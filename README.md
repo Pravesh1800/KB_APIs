@@ -7,7 +7,8 @@ Standalone snapshot of the tenant Knowledge Base and project-document scoped ind
 - `files_app/api/scoped_rag_indexing.py` - Django REST API views for tenant KB and project document indexing.
 - `files_app/api/summarisation_agent.py` - Django REST API view for the summarisation agent.
 - `files_app/services_scoped_rag_indexing.py` - scoped manifest generation, locking, progress payloads, and index runner orchestration.
-- `files_app/services_summarisation_agent.py` - summarisation agent retrieval, exclusion filters, optional repeated internet search, evidence packaging, and answer generation.
+- `files_app/services_summarisation_agent.py` - skill-driven agent retrieval, exclusion filters, optional repeated internet search, evidence packaging, and answer generation.
+- `files_app/agent_skills/summarisation.md` - default replaceable markdown skill file used by the agent.
 - `files_app/scoped_index_urls.py` - URL routes for the scoped index APIs.
 - `files_app/tasks.py` - Celery task integration for scoped index execution.
 - `knowledge_rag/indexer.py` - core page/topic indexing logic with scoped metadata and underscore-normalized tags.
@@ -35,7 +36,7 @@ tags = knowledge_base, kb:risk_playbooks, project_document, project_doc_type:ten
 
 ## Summarisation agent API
 
-Default use case is `summarisation`.
+Default use case and skill are `summarisation`.
 
 ```http
 POST /api/projects/{project_id}/agents/summarisation
@@ -48,6 +49,7 @@ Example request:
 {
   "query": "Create an executive summary with bid positioning, outcomes, competitiveness, and immediate response actions.",
   "use_case": "summarisation",
+  "skill_key": "summarisation",
   "use_internet_search": true,
   "internet_search_repetitions": 2,
   "excluded_kb_folders": ["clause_library"],
@@ -57,6 +59,15 @@ Example request:
   "max_evidence_items": 12
 }
 ```
+
+Skill behavior:
+
+- The endpoint is intentionally generic even though the route is named `summarisation`.
+- `skill_key` selects `files_app/agent_skills/{skill_key}.md`.
+- If `skill_key` is omitted, the API uses `use_case`; if both are omitted, it uses `summarisation`.
+- To reuse the same agent for another document type, add or replace a markdown skill file and call the API with that `skill_key`.
+- The skill file controls purpose, output structure, quality rules, and style. Retrieval, tag exclusions, internet-search repetitions, and evidence packaging stay the same.
+- If a requested skill file is missing, the API falls back to `summarisation.md` and returns that in the `skill` response metadata.
 
 Filtering behavior:
 
@@ -77,6 +88,12 @@ Example response shape:
 {
   "status": "complete",
   "use_case": "summarisation",
+  "skill": {
+    "requested_key": "summarisation",
+    "selected_key": "summarisation",
+    "path": "files_app/agent_skills/summarisation.md",
+    "fallback_used": false
+  },
   "project_id": "uuid",
   "answer": "Municipal utilities expansion with strict technical compliance...",
   "evidence": [

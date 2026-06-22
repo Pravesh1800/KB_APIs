@@ -22,6 +22,21 @@ DEFAULT_MAX_TOPICS = 80
 DEFAULT_MAX_EVIDENCE_ITEMS = 12
 DEFAULT_MAX_SEARCH_ROUNDS = 2
 DEFAULT_TOPIC_CONTENT_CHARS = 1200
+DEFAULT_SKILL_TEXT = """# Summarisation Agent Skill
+
+Create a concise, tender-specific executive summary from the provided indexed evidence.
+
+Return plain text with:
+- One opening positioning paragraph.
+- Numbered sections for Executive Summary, Bid Positioning, Expected Outcomes, Why This Bid Is Competitive, and Immediate Response Actions.
+- A compact Expected Outcomes table when useful.
+
+Rules:
+- Use only provided evidence and supplied internet-search context.
+- Do not invent web facts if internet search is skipped, empty, or failed.
+- Avoid generic capability boilerplate.
+- Tie every material claim to the available evidence.
+"""
 
 
 @dataclass(frozen=True)
@@ -30,6 +45,7 @@ class AgentRequest:
     tenant_id: str
     project_id: str
     use_case: str
+    skill_key: str
     query: str
     excluded_tags: set[str]
     excluded_kb_folders: set[str]
@@ -132,6 +148,7 @@ def normalize_tag_set(values: Any) -> set[str]:
 
 def parse_agent_request(*, payload: dict[str, Any], tenant_slug: str, tenant_id: str, project_id: str) -> AgentRequest:
     use_case = machine_id(payload.get("use_case") or DEFAULT_USE_CASE) or DEFAULT_USE_CASE
+    skill_key = machine_id(payload.get("skill_key") or payload.get("skill") or use_case) or DEFAULT_USE_CASE
     query = str(payload.get("query") or payload.get("instruction") or "").strip()
     if not query:
         query = (
@@ -143,6 +160,7 @@ def parse_agent_request(*, payload: dict[str, Any], tenant_slug: str, tenant_id:
         tenant_id=tenant_id,
         project_id=str(project_id),
         use_case=use_case,
+        skill_key=skill_key,
         query=query,
         excluded_tags=normalize_tag_set(payload.get("excluded_tags") or payload.get("exclude_tags")),
         excluded_kb_folders=normalize_set(payload.get("excluded_kb_folders") or payload.get("exclude_kb_folders")),
@@ -161,6 +179,42 @@ def parse_agent_request(*, payload: dict[str, Any], tenant_slug: str, tenant_id:
         max_topics=max(1, min(int(payload.get("max_topics") or DEFAULT_MAX_TOPICS), 300)),
         max_evidence_items=max(1, min(int(payload.get("max_evidence_items") or DEFAULT_MAX_EVIDENCE_ITEMS), 40)),
     )
+
+
+def agent_skill_dir() -> Path:
+    configured = str(getattr(settings, "RAG_AGENT_SKILL_DIR", "") or os.getenv("RAG_AGENT_SKILL_DIR", "")).strip()
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent / "agent_skills"
+
+
+def load_agent_skill(skill_key: str) -> dict[str, Any]:
+    requested_key = machine_id(skill_key) or DEFAULT_USE_CASE
+    directory = agent_skill_dir()
+    requested_path = directory / f"{requested_key}.md"
+    fallback_path = directory / f"{DEFAULT_USE_CASE}.md"
+
+    selected_key = requested_key
+    selected_path = requested_path
+    fallback_used = False
+    if not requested_path.exists():
+        selected_key = DEFAULT_USE_CASE
+        selected_path = fallback_path
+        fallback_used = requested_key != DEFAULT_USE_CASE
+
+    if selected_path.exists():
+        content = selected_path.read_text(encoding="utf-8-sig").strip()
+    else:
+        content = DEFAULT_SKILL_TEXT.strip()
+        fallback_used = True
+
+    return {
+        "requested_key": requested_key,
+        "selected_key": selected_key,
+        "path": str(selected_path),
+        "fallback_used": fallback_used,
+        "content": content,
+    }
 
 
 def load_topics_for_agent(request: AgentRequest) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -306,28 +360,33 @@ def run_internet_search_rounds(request: AgentRequest, selected_topics: list[dict
     return searches
 
 
-def build_agent_prompt(request: AgentRequest, topics: list[dict[str, Any]], searches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_agent_prompt(
+    request: AgentRequest,
+    topics: list[dict[str, Any]],
+    searches: list[dict[str, Any]],
+    skill: dict[str, Any],
+) -> list[dict[str, Any]]:
     internet_context = json.dumps(searches, ensure_ascii=False, indent=2) if searches else "No internet search context."
     return [
         {
             "role": "system",
             "content": (
-                "You are a bid summarisation agent. Produce a polished, tender-specific executive summary. "
-                "Use only the provided indexed evidence and internet context. If internet search is skipped or empty, do not invent web facts. "
-                "Default use case is summarisation. Avoid generic boilerplate; tie every claim to the available evidence. "
-                "Return plain text in this structure: one opening positioning paragraph, then numbered sections with headings, "
-                "including Executive Summary, Bid Positioning, Expected Outcomes, Why This Bid Is Competitive, and Immediate Response Actions. "
-                "Use a compact table for Expected Outcomes when useful."
+                "You are a configurable RAG document agent. Follow the loaded skill file as the source of truth for "
+                "document purpose, structure, style, completion criteria, and quality rules. Use only the provided "
+                "indexed evidence and internet context. If internet search is skipped, empty, or failed, do not invent "
+                "web facts. Preserve document-specific precision and avoid generic boilerplate.\n\n"
+                f"Loaded skill file ({skill.get('selected_key')}):\n{skill.get('content')}"
             ),
         },
         {
             "role": "user",
             "content": (
                 f"Use case: {request.use_case}\n"
+                f"Skill key: {skill.get('selected_key')}\n"
                 f"User instruction: {request.query}\n\n"
                 f"Indexed evidence:\n{format_topic_context(topics)}\n\n"
                 f"Internet context:\n{internet_context}\n\n"
-                "Now generate the final summarisation output."
+                "Now generate the final output according to the loaded skill file."
             ),
         },
     ]
@@ -349,13 +408,14 @@ def build_client() -> OpenRouterHTTPClient | None:
     )
 
 
-def fallback_summary(request: AgentRequest, topics: list[dict[str, Any]]) -> str:
+def fallback_summary(request: AgentRequest, topics: list[dict[str, Any]], skill: dict[str, Any]) -> str:
     names = [str(topic.get("topic_name") or "Tender evidence") for topic in topics[:6]]
     lead = names[0] if names else "Tender opportunity"
     return (
         f"{lead} with evidence-led compliance review and delivery planning.\n"
         "The available indexed material indicates a documentation-heavy opportunity where the response should connect scope, "
         "risk controls, compliance evidence, programme discipline, and immediate clarification actions.\n\n"
+        f"Skill used: {skill.get('selected_key')}\n\n"
         "1 Executive Summary\n"
         "This section should summarize the tender position, expected client value, and the bidder's practical delivery fit.\n\n"
         "1.1 Bid Positioning\n"
@@ -374,14 +434,19 @@ def fallback_summary(request: AgentRequest, topics: list[dict[str, Any]]) -> str
     )
 
 
-def generate_summary_answer(request: AgentRequest, topics: list[dict[str, Any]], searches: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+def generate_summary_answer(
+    request: AgentRequest,
+    topics: list[dict[str, Any]],
+    searches: list[dict[str, Any]],
+    skill: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
     client = build_client()
     model = str(os.getenv("OPENROUTER_SUMMARISATION_MODEL") or os.getenv("OPENROUTER_MODEL") or DEFAULT_MODEL)
     if client is None:
-        return fallback_summary(request, topics), {"model": "", "mode": "fallback_no_llm_key"}
+        return fallback_summary(request, topics, skill), {"model": "", "mode": "fallback_no_llm_key"}
     response = client.chat.completions.create(
         model=model,
-        messages=build_agent_prompt(request, topics, searches),
+        messages=build_agent_prompt(request, topics, searches, skill),
         temperature=float(os.getenv("SUMMARISATION_AGENT_TEMPERATURE", "0.2")),
         max_tokens=int(os.getenv("SUMMARISATION_AGENT_MAX_TOKENS", "2200")),
     )
@@ -396,13 +461,20 @@ def run_summarisation_agent(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     request = parse_agent_request(payload=payload, tenant_slug=tenant_slug, tenant_id=tenant_id, project_id=project_id)
+    skill = load_agent_skill(request.skill_key)
     all_topics, load_stats = load_topics_for_agent(request)
     selected_topics, selection_stats = select_topics(all_topics, request)
     searches = run_internet_search_rounds(request, selected_topics)
-    answer, generation = generate_summary_answer(request, selected_topics, searches)
+    answer, generation = generate_summary_answer(request, selected_topics, searches, skill)
     return {
         "status": "complete",
         "use_case": request.use_case,
+        "skill": {
+            "requested_key": skill.get("requested_key"),
+            "selected_key": skill.get("selected_key"),
+            "path": skill.get("path"),
+            "fallback_used": skill.get("fallback_used"),
+        },
         "project_id": request.project_id,
         "generated_at": utc_now(),
         "answer": answer,
